@@ -122,7 +122,6 @@ Le secours gratuit peut être essayé en cas d'indisponibilité. Un secours pote
 ```sh
 npm install --ignore-scripts
 npm test
-npx playwright install chromium
 npm run test:browser
 ```
 

@@ -17,6 +17,7 @@ async function run(){
  const server=http.createServer(async(req,res)=>{try{const file=new URL(req.url,'http://x').pathname.replace(/^\//,'')||'index.html';const absolute=path.resolve(root,file);if(!absolute.startsWith(root+path.sep))throw Error();res.setHeader('content-type',mime[path.extname(file)]||'text/plain');res.end(await fs.readFile(absolute))}catch(e){res.statusCode=404;res.end('not found')}});
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const url='http://127.0.0.1:'+server.address().port+'/';
  const opts={headless:true,args:['--no-sandbox']};if(process.env.CHROMIUM_EXECUTABLE)opts.executablePath=process.env.CHROMIUM_EXECUTABLE;
+ else { const portable=require('@sparticuz/chromium');opts.executablePath=await portable.executablePath(); }
  let browser;
  try{
   browser=await chromium.launch(opts);
@@ -32,7 +33,7 @@ async function run(){
       const send=(status,value)=>r.fulfill({status,contentType:'application/json',headers:{'access-control-allow-origin':'*','access-control-allow-methods':'GET,POST,PATCH,DELETE,OPTIONS','access-control-allow-headers':'apikey,authorization,content-type,prefer,range,range-unit'},body:JSON.stringify(value)});
       if(method==='OPTIONS')return send(200,{});
       if(u.pathname.includes('/auth/v1/token')){
-        const id=data?.email?.includes('bob')||data?.refresh_token==='refresh-'+userB?userB:userA;
+        const id=data?.email?.toLowerCase().includes('bob')||data?.refresh_token==='refresh-'+userB?userB:userA;
         return send(200,{access_token:id,refresh_token:'refresh-'+id,expires_in:3600,user:{id,email:data?.email||'test@example.test'}});
       }
       if(u.pathname.includes('/auth/v1/logout'))return send(200,{});
