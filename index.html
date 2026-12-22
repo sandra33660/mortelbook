@@ -10,6 +10,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <script src="config.js"></script>
+<script src="js/safe.js"></script>
 <script src="js/shim.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -268,7 +269,9 @@ li.crep{margin-left:22px}
 
 <script>
 (function(){
-const KEY='mortelbook-v1';
+const KEY='mortelbook-v1', STORE=window.MB.storage;
+const safe=window.MBSafe;
+let authLocalReady=false,syncBlocked=false,paused=false;
 const now=()=>Date.now();
 const uid=()=>Math.random().toString(36).slice(2,9);
 const TAGRE=/(^|[\s>(])#([\p{L}\p{N}_]{2,30})/gu;
@@ -291,9 +294,7 @@ function defaults(){
     dms:{},unread:{},fresh:true,sid:uid()
   };
 }
-let S;
-try{S=JSON.parse(localStorage.getItem(KEY)||'null')}catch(e){S=null}
-if(!S||!S.chars)S=defaults();
+let S=defaults();
 
 function repairState(){
   (S.posts||[]).forEach(p=>{
@@ -372,8 +373,9 @@ async function exportAll(){
   const dl=await claude.use('downloads');if(!dl){toast("Le téléchargement n'est pas disponible ici.");return}
   busy.export=true;render();
   try{
-    const out={app:'mortelbook',version:1,exportedAt:now(),state:JSON.parse(JSON.stringify(S)),bodies:{}};
-    for(const e of (S.stories||[])){try{const b=await loadBody(e.id,true);if(b)out.bodies[e.id]=b}catch(x){}}
+    const out={app:'mortelbook',version:2,exportedAt:now(),state:JSON.parse(JSON.stringify(S)),bodies:{}};
+    for(const e of (S.stories||[])){const b=await loadBody(e.id,!syncBlocked);if(!b)throw {code:'story_missing'};out.bodies[e.id]=b}
+    safe.validateBackup(out);
     const d=new Date();const name=`mortelbook-export-${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}.json`;
     busy.export=false;render();
     await dl.save({filename:name,data:JSON.stringify(out)});
@@ -383,28 +385,29 @@ async function exportAll(){
 async function syncRemote(){
   if(!dbRef||!myId||!remoteLoaded)return;
   const col=dbRef.collection('data/users/'+myId);
-  const main=Object.assign({},S,{dms:{},groups:(S.groups||[]).map(g=>Object.assign({},g,{msgs:[]}))});
-  const jobs=[['state',shrinkMain(main)]];
-  const fit=arr=>JSON.stringify(arr);
-  Object.keys(S.dms||{}).forEach(cid=>jobs.push(['dm-'+cid,fit(S.dms[cid]=S.dms[cid]||[])]));
-  (S.groups||[]).forEach(g=>jobs.push(['grp-'+g.id,fit(g.msgs=g.msgs||[])]));
+  if(syncBlocked||paused)return;
+  try{await MB.verifyWorkspace()}catch(e){saveErr=e.code||'unavailable';if(e.code==='conflict')conflictBanner();else banner('⚠️ Sauvegarde en ligne indisponible : la copie locale est conservée.');return}
+  const main=Object.assign({},S,{storageVersion:2});
+  const snapshotAt=main.savedAt||now(),jobs=[['state',JSON.stringify(main)]];
   for(const [k,j] of jobs){
     if(written[k]===j)continue;
     if(k==='state'&&main.fresh)continue;
     const err=await putRetry(col,k,j,S.savedAt||now());const ok=!err;
-    if(!ok){saveErr=err&&err.code||'erreur';banner(`⚠️ La sauvegarde en ligne a échoué (${saveErr}). Tes données restent sur cet appareil pour l'instant : vérifie ta connexion si ça persiste.`);return}
+    if(!ok){saveErr=err&&err.code||'erreur';if(saveErr==='conflict'){conflictBanner();return}banner(`⚠️ La sauvegarde en ligne a échoué (${saveErr}). Tes données restent sur cet appareil pour l'instant : vérifie ta connexion si ça persiste.`);return}
     written[k]=j;
   }
+  try{STORE.setItem('mb-base',JSON.stringify({revision:MB.revision('state'),at:snapshotAt}));if(S.savedAt===snapshotAt)STORE.removeItem('mb-dirty')}catch(e){}
   if(saveErr){saveErr=null;banner('')}
   try{const day=Math.floor(now()/864e5);if(!main.fresh&&S.chars.length>2&&S.bakDay!==day){const k='bak-'+(day%3);const sn=await col.doc(k).get();if(sn.exists){const d=sn.data()||{};if(d.n&&d.v)chunkMeta[k]={n:d.n,v:d.v}}await putKey(col,k,jobs[0][1]);S.bakDay=day}}catch(e){}
 }
 function save(){
+  if(!authLocalReady||paused)return;
   clearTimeout(saveTimer);
   saveTimer=setTimeout(()=>{
     trim();
     if(remoteLoaded&&S.fresh)delete S.fresh;
-    S.savedAt=now();
-    try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}
+    S.savedAt=now();saveTimer=null;
+    try{STORE.setItem(KEY,JSON.stringify(S));STORE.setItem('mb-dirty','1')}catch(e){banner('⚠️ Stockage local saturé : ne ferme pas la page et exporte tes données au plus vite.')}
     saving=saving.then(syncRemote).catch(()=>{});
   },500);
 }
@@ -594,6 +597,7 @@ function persona(c,mode){
     if(c.friendOnly)p+=`\n${S.me.name} a fait comprendre à ${c.name} qu'elle veut seulement de l'amitié, et il l'a accepté : plus AUCUNE drague, ni allusion romantique, ni jalousie amoureuse. Il reste proche d'elle comme un ami fidèle${c.score>=80?', presque un membre de sa famille':''}, avec sa propre personnalité (taquin, protecteur, bourru...).`;
   }}
   if(c.core===undefined){const k=(c.memories||[]).filter(m=>/mari|épous|fianç|alliance|bague|enfant|bébé|enceinte|emménag|vivent ensemble|chez eux/i.test(m));c.core=k.join('\n')}
+  if(c.album&&c.album.length)p+=`\nSouvenirs choisis : ${c.album.slice(0,12).map(x=>String(x.title)+': '+String(x.note)).join(' ; ')}`;
   if(c.core&&c.core.trim())p+=`\nÀ NE JAMAIS OUBLIER (faits établis entre ${c.name} et ${S.me.name}, toujours vrais) :\n${c.core.trim()}`;
   if(c.pins&&c.pins.length)p+=`\nMOMENTS FORTS DE VOTRE HISTOIRE (gardés précieusement par ${S.me.name}, ${c.name} s'en souvient et peut y faire allusion) :\n${c.pins.map(x=>`- ${new Date(x.ts).toLocaleDateString('fr-FR')} · ${x.who==='me'?S.me.name:c.name} : « ${x.t} »`).join('\n')}`;
   if(c.memories&&c.memories.length)p+=`\nCe que ${c.name} sait déjà de ${S.me.name} : ${c.memories.join(' ; ')}.`;
@@ -678,6 +682,7 @@ function spicify(p){return p.replace("Une romance est possible quand la relation
 const canSpicy=c=>!!c&&(c.score>=80||c.partner==='me');
 const routeFor=c=>c&&c.spicy&&canSpicy(c)?'spicy':undefined;
 async function askJSON(prompt,route){
+  if(!authLocalReady||paused)throw{code:'unavailable'};
   if(route==='spicy')prompt=spicify(prompt)+`\n\nRAPPEL FINAL : la personne à qui tu parles s'appelle ${S.me.name}. N'utilise jamais un autre prénom pour elle (seulement ${S.me.name} ou un petit nom affectueux). Reste le personnage décrit plus haut, avec sa tendresse envers elle. Réponds uniquement avec le JSON demandé, sans texte avant ni après.`;
   const feat=FEAT||'Autre';FEAT=null;
   const s=sample||(samplePromise?await samplePromise:null);
@@ -702,9 +707,10 @@ function errText(e){
   if(c==='rate_limited')return'Le modèle est saturé ou sa limite est atteinte. Réessaie dans une minute.'+(e.diag?`\n🔧 Détail : ${e.diag}`:'');
   if(c==='unavailable')return'Connexion impossible (internet ou serveur). Réessaie dans un instant.'+(e.diag?`\n🔧 Détail : ${e.diag}`:'');
   if(c==='no_key'||c==='bad_key'||c==='no_model')return'Réglages IA à vérifier : '+(e.message||c)+'.';
+  if(c==='paid_fallback'||c==='price_unknown')return e.message||'Secours payant ou tarif inconnu : vérifie les réglages IA.';
   if(c==='credits')return'Crédit OpenRouter épuisé : recharge-le sur openrouter.ai.';
   if(c==='blocked')return'Le modèle a refusé de répondre. Réessaie, ou change de modèle dans ⚙️.';
-  if(c==='budget')return'Limite quotidienne atteinte. Tu peux la modifier dans 📊 Conso.';
+  if(c==='budget')return e.message||'Limite quotidienne atteinte. Modifie-la dans 📊 Conso ou ⚙️ IA.';
   if(c==='cancelled')return'';
   return'La réponse n\'est pas arrivée. Réessaie.'+(c?` (code : ${c})`:'');
 }
@@ -870,7 +876,7 @@ async function spontaneous(c,reason){
   delete busy['dm-'+c.id];save();render();scrollChat();
 }
 function maybeSpontaneous(){
-  if(!S.chars.length||now()-(S.lastSpont||0)<40*60e3)return;
+  if(!authLocalReady||paused||!S.chars.length||now()-(S.lastSpont||0)<40*60e3)return;
   S.lastSpont=now();save();
   const w=S.chars.map(c=>10+Math.abs(c.score));const tot=w.reduce((a,b)=>a+b,0);
   let r=Math.random()*tot,i=0;while(r>w[i]){r-=w[i];i++}
@@ -913,7 +919,7 @@ async function chooseEvent(choice){
       r.scene=cleanScene(r.scene);
       const ended=last||(canEnd&&(r.end===true||r.end==='true'));
       ev.steps.push({scene:r.scene,choices:ended?[]:cleanChoices(r.choices),pick:null});
-      if(ended||!(r.choices||[]).length){ev.done=true;S.eventLog=(S.eventLog||[]).concat(`${ev.title} (avec ${(ev.cast||[]).map(nameOf).join(', ')||'plusieurs persos'})`).slice(-8)}
+      if(ended||!(r.choices||[]).length){ev.done=true;for(const cid of ev.cast||[]){const ch=charById(cid);if(ch){ch.album=ch.album||[];ch.album.unshift({id:uid(),ts:now(),title:ev.title,note:String(ev.steps.map(x=>x.pick||'').filter(Boolean).join(' → ')).slice(0,1000),kind:'event'});ch.album=ch.album.slice(0,100)}}S.eventLog=(S.eventLog||[]).concat(`${ev.title} (avec ${(ev.cast||[]).map(nameOf).join(', ')||'plusieurs persos'})`).slice(-8)}
       const m=r.memories||{};Object.keys(m).forEach(id=>{const c=charById(id);if(c&&m[id]&&String(m[id]).trim()){c.memories=c.memories||[];c.memories.push(String(m[id]).trim().slice(0,140))}});
       const d=r.deltas||{};Object.keys(d).forEach(id=>{const c=charById(id);if(c)applyDelta(c,d[id],(r.why||{})[id],true)});
     }else{cur.pick=null;toast("La suite n'est pas arrivée. Réessaie.")}
@@ -944,19 +950,20 @@ function sumDays(n){
 const fmtN=n=>Math.round(n).toLocaleString('fr-FR');
 const fmtE=usd=>{const e=usd*U().eur;return e<0.01&&e>0?'< 0,01 €':e.toLocaleString('fr-FR',{style:'currency',currency:'EUR',minimumFractionDigits:2,maximumFractionDigits:2})};
 function statsView(){
-  const u=U();const t=sumDays(1),w=sumDays(7),all=sumDays(0);
+  const u=U();const t=sumDays(1),w=sumDays(7),all=sumDays(0),actual=MB.usage();
   const block=(lab,x)=>`<div class="stat"><div class="small">${lab}</div><div class="big">${fmtE(costOf(x))}</div><div class="small">${fmtN(x.calls)} appels, ~${fmtN(tok(x.i)+tok(x.o))} tokens</div></div>`;
   const feats=Object.entries(all.f).sort((a,b)=>costOf(b[1])-costOf(a[1]));const maxF=feats.length?costOf(feats[0][1]):1;
   const days=[];for(let i=13;i>=0;i--){const k=dayKey(new Date(now()-i*864e5));days.push([k,u.days[k]||{calls:0,i:0,o:0}])}
   const maxD=Math.max(...days.map(([,d])=>costOf(d)),1e-9);
   const nDays=Math.max(1,Object.keys(u.days).length);const avg=costOf(all)/nDays;
   return `<div class="chathead"><button class="back" id="sback2" aria-label="Retour">←</button><div><b>📊 Conso</b><div class="small">Estimations, voir les limites en bas</div></div></div>
-  <div class="stats">${block("Aujourd'hui",t)}${block('7 derniers jours',w)}${block('Depuis le début',all)}</div>
+  <div class="card"><div class="nm">Consommation réelle remontée aujourd’hui</div><p class="small">Sur cet appareil, par fournisseur et modèle (retours API disponibles).</p><div class="big">${actual.usd.toFixed(4)} $</div><div class="small"> ${actual.unknownCost} coût(s) non communiqué(s) · ${actual.unknown} usage(s) sans compteurs ${actual.estimatedUpperUSD?' · réserve prudente '+actual.estimatedUpperUSD.toFixed(4)+' $':''}</div>${actual.entries.map(x=>`<div class="frow"><b>${esc(x.provider)} · ${esc(x.model)}</b><div class="small">${x.successes}/${x.attempts} appels réussis · ${fmtN(x.inTokens)} tokens entrée / ${fmtN(x.outTokens)} sortie · ${x.usd.toFixed(4)} $ ${x.unknownCost?"+ coût inconnu":""}</div></div>`).join("")}</div><div class="small">Anciennes estimations (non contractuelles)</div><div class="stats">${block("Aujourd'hui",t)}${block('7 derniers jours',w)}${block('Depuis le début',all)}</div>
   <div class="card"><div class="nm">14 derniers jours</div><div class="bars">${days.map(([k,d])=>`<div class="bar" title="${k} : ${fmtE(costOf(d))}"><span style="height:${Math.round(costOf(d)/maxD*100)}%"></span><em>${k.slice(8)}</em></div>`).join('')}</div></div>
   <div class="card"><div class="nm">Par fonctionnalité</div>${feats.length?feats.map(([k,f])=>`<div class="frow"><div class="flab"><span>${esc(k)}</span><span class="small">${fmtE(costOf(f))}, ${fmtN(f.calls)} appels</span></div><div class="gauge"><span class="pos" style="left:0;width:${Math.round(costOf(f)/maxF*100)}%"></span></div></div>`).join(''):'<p class="small">Rien pour l\'instant.</p>'}</div>
   <div class="card"><div class="nm">Si c'était une appli web</div><div class="small">Ta moyenne : ${fmtE(avg)} par jour d'utilisation, soit ~${fmtE(avg*30)} par mois.</div>
     <label for="uusers">Nombre d'utilisateurs aussi actifs que toi</label><input type="text" id="uusers" inputmode="numeric" value="${u.users}">
     <div class="big" id="uproj" style="margin-top:8px">${fmtE(avg*30*(+u.users||0))} / mois</div></div>
+  <div class="card"><div class="nm">Pendant ton absence</div><label class="check"><input type="checkbox" id="aben" ${S.absencePrefs?.enabled!==false?'checked':''}> Proposer un récapitulatif</label><label>Après combien d'heures ?</label><input id="abhours" type="number" min="1" max="72" value="${S.absencePrefs?.hours||2}"><label>Nombre maximum de nouvelles publications</label><input id="abmax" type="number" min="1" max="5" value="${S.absencePrefs?.maxPosts||3}"><div class="actions"><button class="btn small" id="absave">Enregistrer</button></div></div>
   <div class="card"><div class="nm">Protéger mon quota</div>
     <label for="ulimit">Limite d'appels par jour (0 = aucune)</label><input type="text" id="ulimit" inputmode="numeric" value="${u.limit}">
     <label class="check"><input type="checkbox" id="uhard" ${u.hard?'checked':''}> Bloquer au-delà de la limite (sinon simple alerte)</label>
@@ -1288,6 +1295,7 @@ function snapsRow(){
   </div>`;
 }
 async function maybeSnaps(force){
+  if(!authLocalReady||paused)return;
   if(busy.snaps||!S.chars.length)return;
   if(!force&&now()-(S.lastSnapGen||0)<3*3600e3)return;
   const s=sample||(samplePromise?await samplePromise:null);if(!s)return;
@@ -1341,18 +1349,22 @@ function renderOv(){
 
 /* ---------- absence ---------- */
 let absence=null;
-(function(){const last=S.lastSeen||0;const gap=now()-last;if(last&&gap>2*3600e3&&S.chars.length>=2)absence={hours:Math.round(gap/3600e3),since:last,state:'idle'};S.lastSeen=now();save();})();
+function initAbsence(){const last=S.lastSeen||0,gap=now()-last,prefs=S.absencePrefs||{};
+  if(S.absenceRecap&&S.absenceRecap.state==='done'&&!S.absenceRecap.dismissed)absence=S.absenceRecap;
+  else if(prefs.enabled!==false&&last&&gap>(prefs.hours||2)*3600e3&&S.chars.length>=2)absence={hours:Math.round(gap/3600e3),since:last,state:'idle'};
+  S.lastSeen=now();
+}
 async function runAbsence(){
   if(!absence||absence.state!=='idle')return;
   absence.state='busy';render();
-  const n=absence.hours<5?2:absence.hours<10?3:absence.hours<20?4:5;
+  const n=Math.min(S.absencePrefs?.maxPosts||3,absence.hours<5?2:absence.hours<10?3:absence.hours<20?4:5);
   const cast=pickCast([],Math.min(S.chars.length,8));
   const recent=S.posts.slice(0,5).map(p=>`- ${nameOf(p.author)} : ${p.text}`).join('\n');
   const prompt=`${frame()}\n\nPersonnages :\n\n${castText(cast)}\n\n${S.me.name} s'est absentée environ ${absence.hours} heures. Pendant ce temps, la vie a continué sur Mortelbook entre les personnages, sans elle.\nPosts récents (avant son départ) :\n${recent||'aucun'}\n\nInvente ce qui s'est passé : EXACTEMENT ${n} posts, publiés par des personnages différents à des moments différents (matin, soir, nuit...), chacun avec 1 à 5 commentaires où ils interagissent entre eux (piques, alliances, complicités, jalousies), en cohérence avec leurs relations. Les posts peuvent parler d'elle en son absence.\nAjoute éventuellement un potin : un message privé qu'un personnage envoie à ${S.me.name} pour lui raconter ce qu'un autre a dit ou fait (ou null s'il n'y en a pas).\nRésume le tout en 2 phrases, ton léger, comme un journal people, en ne parlant QUE de ce qui figure réellement dans les posts et commentaires que tu écris.\n${DELTA_RULE}\n\nRéponds UNIQUEMENT avec ce JSON :\n{"summary":"...","posts":[{"author":"id","text":"...","likes":["id"],"comments":[{"id":"id","text":"..."}]}],"gossip":{"from":"id","text":"..."},"pairDeltas":{"idA|idB":0}}`;
   try{
     const r=await (FEAT='Pendant ton absence',askJSON)(prompt);
     const span=now()-absence.since;
-    (r.posts||[]).forEach((po,i)=>{
+    (r.posts||[]).slice(0,n).forEach((po,i)=>{
       if(!charById(po.author)||!po.text)return;
       const t=absence.since+span*((i+1)/((r.posts.length||1)+1));
       S.posts.unshift({id:uid(),author:po.author,text:po.text,ts:t,likes:(po.likes||[]).filter(x=>charById(x)&&x!==po.author),comments:(po.comments||[]).filter(c=>charById(c.id)&&c.text).map((c,j)=>({author:c.id,text:c.text,ts:t+(j+1)*60e3}))});
@@ -1360,7 +1372,7 @@ async function runAbsence(){
     S.posts.sort((a,b)=>b.ts-a.ts);
     const g=r.gossip;
     if(g&&charById(g.from)&&g.text){(S.dms[g.from]=S.dms[g.from]||[]).push({from:'them',text:g.text,ts:now()});S.unread[g.from]=1;notify('🤫',`${nameOf(g.from)} a un potin pour toi.`,{t:'dm',id:g.from})}
-    absence.state='done';absence.summary=r.summary||'Il s\'est passé des choses...';absence.gossip=g&&charById(g.from)?g.from:null;
+    absence.state='done';absence.summary=r.summary||'Il s\'est passé des choses...';absence.gossip=g&&charById(g.from)?g.from:null;S.absenceRecap={...absence};
   }catch(e){absence.state='idle';const t=errText(e);if(t)toast(t)}
   save();render();
 }
@@ -1377,7 +1389,7 @@ const DEF_LISTS=[{id:'lu',name:'✅ Lues'},{id:'drole',name:'😂 Drôles'},{id:
 function lists(){if(!S.lists)S.lists=DEF_LISTS.map(x=>({...x}));return S.lists}
 function inList(e,lid){return lid==='fav'?!!e.fav:(e.lists||[]).includes(lid)}
 function toggleList(e,lid){if(lid==='fav'){e.fav=!e.fav;return}e.lists=e.lists||[];const i=e.lists.indexOf(lid);if(i>=0)e.lists.splice(i,1);else e.lists.push(lid)}
-function askText(title,def,fn){const d=document.createElement('div');d.className='askov';d.innerHTML=`<div class="box" role="dialog"><p style="margin:0 0 8px"><b>${esc(title)}</b></p><input type="text" maxlength="40" value="${esc(def||'')}" style="width:100%" placeholder="Ex : 💘 Slow burn"><div class="row"><button class="btn ghost small" data-a="0">Annuler</button><button class="btn gold small" data-a="1">OK</button></div></div>`;const inp=d.querySelector('input');const done=ok=>{d.remove();const v=inp.value.trim();if(ok&&v)fn(v)};d.addEventListener('click',ev=>{ev.stopPropagation();const a=ev.target.closest('[data-a]');if(ev.target===d)done(false);else if(a)done(a.dataset.a==='1')});inp.addEventListener('keydown',ev=>{if(ev.key==='Enter'){ev.preventDefault();done(true)}});document.body.appendChild(d);setTimeout(()=>inp.focus(),30)}
+function askText(title,def,fn,max=40){const d=document.createElement('div');d.className='askov';d.innerHTML=`<div class="box" role="dialog"><p style="margin:0 0 8px"><b>${esc(title)}</b></p><input type="text" maxlength="${max}" value="${esc(def||'')}" style="width:100%" placeholder="Ex : 💘 Slow burn"><div class="row"><button class="btn ghost small" data-a="0">Annuler</button><button class="btn gold small" data-a="1">OK</button></div></div>`;const inp=d.querySelector('input');const done=ok=>{d.remove();const v=inp.value.trim();if(ok&&v)fn(v)};d.addEventListener('click',ev=>{ev.stopPropagation();const a=ev.target.closest('[data-a]');if(ev.target===d)done(false);else if(a)done(a.dataset.a==='1')});inp.addEventListener('keydown',ev=>{if(ev.key==='Enter'){ev.preventDefault();done(true)}});document.body.appendChild(d);setTimeout(()=>inp.focus(),30)}
 function listChipsHTML(e){return `<div class="chips" style="margin:6px 0 4px">${[{id:'fav',name:'★ Favori'},...lists()].map(l=>`<button class="chip" aria-pressed="${inList(e,l.id)}" data-tlist="${e.id}§${l.id}">${esc(l.name)}</button>`).join('')}<button class="chip" data-newlist="${e.id}">＋ Liste</button></div>`}
 let dbRef=null,myId=null,storyOpen=null,storyCtl=null,libFilter='all';
 const bodies={};
@@ -1395,39 +1407,44 @@ let dbReadyResolve;const dbReady=new Promise(r=>{dbReadyResolve=r;setTimeout(()=
 const bodyScore=b=>b&&Array.isArray(b.chapters)?[(b.chapters.filter(c=>String(c).trim()).length),b.savedAt||0,b.chapters.join('').length]:[-1,0,0];
 function better(a,b){const x=bodyScore(a),y=bodyScore(b);for(let i=0;i<3;i++){if(x[i]!==y[i])return x[i]>y[i]?a:b}return a}
 function localPut(id,json){
-  try{localStorage.setItem('mb-story-'+id,json);return true}catch(e){}
-  // quota full: free space by dropping other cached story copies (they are safe online), then retry
-  try{Object.keys(localStorage).filter(k=>k.startsWith('mb-story-')&&k!=='mb-story-'+id).forEach(k=>localStorage.removeItem(k))}catch(e){}
-  try{localStorage.setItem('mb-story-'+id,json);return true}catch(e){}
-  try{localStorage.removeItem('mb-story-'+id)}catch(e){} // never leave a stale copy behind
-  return false;
+  try{STORE.setItem('mb-story-'+id,json);return true}catch(e){banner('⚠️ Stockage de chapitre saturé : garde la page ouverte et exporte cette histoire.');return false}
 }
 async function saveBody(id){
   const b=bodies[id];if(!b)return;
   const en=S.stories.find(x=>x.id===id);if(en)b.meta={title:en.title,chars:en.chars,ts:en.ts,params:en.params,saga:en.saga};
   b.savedAt=now();
   const json=JSON.stringify(b);
-  localPut(id,json);
-  if(dbRef&&myId){const err=await putRetry(dbRef.collection('data/users/'+myId),'story-'+id,json);if(err)banner(`⚠️ La sauvegarde en ligne de l'histoire a échoué (${err.code||'erreur'}). Elle reste sur cet appareil : vérifie ta connexion si ça persiste.`)}
+  localPut(id,json);try{STORE.setItem('mb-story-dirty-'+id,'1')}catch(e){}
+  if(dbRef&&myId&&!syncBlocked&&!paused){try{await MB.verifyWorkspace();const err=await putRetry(dbRef.collection('data/users/'+myId),'story-'+id,json);if(err)throw err;try{STORE.setItem('mb-story-base-'+id,MB.revision('story-'+id)||'');STORE.removeItem('mb-story-dirty-'+id)}catch(e){}}
+    catch(err){if(err.code==='conflict'){conflictBanner();return}banner(`⚠️ La sauvegarde en ligne de l'histoire a échoué (${err.code||'erreur'}). Elle reste sur cet appareil : vérifie ta connexion si ça persiste.`)}}
 }
 async function loadBody(id,force){
   if(bodies[id]&&!force)return bodies[id];
   let local=null,remote=null;
-  try{const l=localStorage.getItem('mb-story-'+id);if(l)local=JSON.parse(l)}catch(e){}
+  try{const l=STORE.getItem('mb-story-'+id);if(l)local=JSON.parse(l)}catch(e){}
   if(!dbRef)await Promise.race([dbReady,new Promise(r=>setTimeout(r,local?2500:12000))]);
-  if(dbRef&&myId){try{const s=await getKey(dbRef.collection('data/users/'+myId),'story-'+id);if(s)remote=JSON.parse(s)}catch(e){}}
-  let best=better(better(bodies[id]||null,local),remote);
+  let best=better(bodies[id]||null,local);
+  if(dbRef&&myId&&(!syncBlocked||!best)){try{const s=await getKey(dbRef.collection('data/users/'+myId),'story-'+id);if(s)remote=JSON.parse(s)}catch(e){}}
+  if(remote){
+    const choice=safe.shouldUseLocal({remoteRevision:MB.revision('story-'+id),localRevision:STORE.getItem('mb-story-base-'+id),dirty:STORE.getItem('mb-story-dirty-'+id)==='1',hasLocal:!!best,hasRemote:true});
+    if(choice==='conflict')conflictBanner();
+    else if(choice==='remote'){best=remote;try{STORE.setItem('mb-story-base-'+id,MB.revision('story-'+id)||'');STORE.removeItem('mb-story-dirty-'+id)}catch(e){}}
+  }
   if(!best||!Array.isArray(best.chapters))return bodies[id]||null;
   bodies[id]=best;
   if(best===remote&&remote)localPut(id,JSON.stringify(remote));
   // re-upload if this device had the most complete copy
-  if(dbRef&&myId&&best!==remote&&bodyScore(best)[0]>bodyScore(remote)[0])putRetry(dbRef.collection('data/users/'+myId),'story-'+id,JSON.stringify(best));
+  // La lecture ne réécrit jamais une histoire distante.
   const en=S.stories.find(x=>x.id===id);if(en&&en.saga){en.saga.done=best.chapters.filter(c=>String(c).trim()).length}
   return best;
 }
 async function dropBody(id){
-  delete bodies[id];try{localStorage.removeItem('mb-story-'+id)}catch(e){}
-  const d=storyDoc(id);if(d){try{await d.delete()}catch(e){}const m=chunkMeta['story-'+id];if(m){for(let i=0;i<m.n;i++)dbRef.collection('data/users/'+myId).doc('story-'+id+'~'+m.v+'~'+i).delete().catch(()=>{});delete chunkMeta['story-'+id]}}
+  if(syncBlocked||paused){toast('Résous le conflit avant de supprimer une histoire.');return false}
+  const d=storyDoc(id);
+  if(d){try{await MB.verifyWorkspace();await d.delete()}catch(e){if(e.code==='conflict')conflictBanner();else toast('Suppression impossible ; histoire conservée.');return false}}
+  delete bodies[id];try{STORE.removeItem('mb-story-'+id);STORE.removeItem('mb-story-base-'+id);STORE.removeItem('mb-story-dirty-'+id)}catch(e){}
+  const m=chunkMeta['story-'+id];if(d&&m){for(let i=0;i<m.n;i++)dbRef.collection('data/users/'+myId).doc('story-'+id+'~'+m.v+'~'+i).delete().catch(()=>{});delete chunkMeta['story-'+id]}
+  return true;
 }
 const wordCount=b=>b?b.chapters.join(' ').split(/\s+/).filter(Boolean).length:0;
 function splitTitle(text){
@@ -1463,7 +1480,7 @@ async function exportStory(id,kind){
   const e=S.stories.find(x=>x.id===id);if(!e)return;
   const b=await loadBody(id,true);if(!b||!b.chapters.length){toast("L'histoire n'est pas encore chargée, réessaie.");return}
   const dl=await claude.use('downloads');if(!dl){toast("Le téléchargement n'est pas disponible ici.");return}
-  try{await dl.save({filename:storyFileName(e,kind),data:kind==='html'?storyExportHTML(b,e):storyExportTXT(b,e)});exportOpen=null;render();toast('📤 Fichier prêt : tu peux l\'envoyer à ta copine.')}
+  try{const fan=kind==='fantheque',data=kind==='html'?storyExportHTML(b,e):kind==='epub'?new Blob([safe.epub(e,b)],{type:'application/epub+zip'}):fan?JSON.stringify(safe.fanExport(e,b)):storyExportTXT(b,e);await dl.save({filename:storyFileName(e,fan?'mortelbook.json':kind),data});exportOpen=null;render();toast('📤 Fichier prêt : tu peux l\'envoyer à ta copine.')}
   catch(err){if(err&&err.code!=='declined')toast("L'export n'a pas pu se faire"+(err&&err.code?` (${err.code})`:'')+'.')}
 }
 function storyHTML(b,e,only){
@@ -1715,7 +1732,7 @@ Tu écris un roman-feuilleton en ${N} chapitres intitulé « ${entry.title} ».$
 Plan prévu :
 ${sg.plan.map((x,i)=>`${i+1}. ${x}`).join('\n')}
 ${(sg.facts||[]).length?`\nBIBLE DE CONTINUITÉ (faits déjà établis : à respecter STRICTEMENT, ne jamais contredire. Garde les mêmes âges, dates, numéros et contenus de règles, origines des objets ; quand tu cites un texte écrit déjà vu, reprends-le mot pour mot) :\n- ${sg.facts.join('\n- ')}\n`:''}${prevSums?`\nRésumé des chapitres précédents :\n${prevSums}\n`:''}${lastCtx?`\nTexte intégral du chapitre ${n-1} (pour la continuité du style et des détails) :\n---\n${lastCtx}\n---\n`:''}
-Écris maintenant le chapitre ${n} sur ${N}, environ ${words} mots, en suivant le point ${n} du plan.${direction?` La lectrice souhaite : ${direction}. Intègre-le, quitte à adapter la suite du plan.`:''} ${n<N?"Ce n'est PAS la fin : fais avancer l'intrigue et les relations, et termine sur une accroche qui donne envie de lire la suite.":"C'est le DERNIER chapitre : résous l'intrigue et offre une vraie fin, marquante et satisfaisante."}
+Écris maintenant le chapitre ${n} sur ${N}, environ ${words} mots, en suivant le point ${n} du plan.${entry.forkOf?' Cette version est une variante indépendante : à partir de la bifurcation, adapte librement le plan selon la lectrice.':''}${direction?` La lectrice souhaite : ${direction}. Intègre-le, quitte à adapter la suite du plan.`:''} ${n<N?"Ce n'est PAS la fin : fais avancer l'intrigue et les relations, et termine sur une accroche qui donne envie de lire la suite.":"C'est le DERNIER chapitre : résous l'intrigue et offre une vraie fin, marquante et satisfaisante."}
 
 Format : première ligne « CHAPITRE : » suivi du titre du chapitre, puis une ligne vide, puis le texte. À la toute fin, sur une ligne séparée, écris « RÉSUMÉ : » suivi d'un résumé du chapitre en 2 ou 3 phrases, puis sur une autre ligne « FAITS : » suivi, une par ligne commençant par « - », des NOUVEAUX faits concrets établis dans ce chapitre qu'il faudra respecter ensuite (texte exact des mots, étiquettes, lettres ou règles écrits ; objets donnés et leur origine ; qui sait quoi ; dates ; détails physiques). Ni le résumé ni les faits ne seront montrés à la lectrice. Rien d'autre.`;
   busy.story=id;busy.storyCh=n-1;if(n===1)entry.readCh=0;render();
@@ -1913,7 +1930,7 @@ function storiesView(){
     if(!b&&!loadTry[e.id]){loadTry[e.id]=1;loadBody(e.id).then(r=>{if(r)delete loadTry[e.id];if(storyOpen===e.id)render()})}
     const writing=busy.story===e.id;
     return `<div class="chathead"><button class="back" id="sback" aria-label="Retour à la bibliothèque">←</button><div><b>Bibliothèque</b><div class="small">${esc(e.chars.join(', '))}</div></div></div>
-    <article class="reader">${renaming===e.id?`<div class="creply" style="margin-bottom:8px"><input type="text" id="rnin" value="${esc(e.title)}" aria-label="Nouveau titre"><button class="btn small gold" data-rnok="${e.id}">OK</button></div>`:`<h2 id="rtitle">${esc(e.title)}</h2>${writing?'':`<button class="btn ghost small" data-rn="${e.id}" style="margin:2px 6px 8px 0">✏️ Renommer</button><button class="btn ghost small" data-sexp="${e.id}" aria-expanded="${exportOpen===e.id}" style="margin:2px 0 8px">📤 Exporter</button>${exportOpen===e.id?`<div class="card" style="margin:4px 0 10px"><div class="small" style="margin-bottom:8px">Pour la faire lire à quelqu'un : envoie-lui le fichier par message ou par e-mail.</div><div class="actions" style="justify-content:flex-start;gap:8px"><button class="btn gold small" data-sexpk="${e.id}§html">📄 Page lisible (.html)</button><button class="btn ghost small" data-sexpk="${e.id}§txt">Texte brut (.txt)</button></div><div class="small" style="margin-top:8px">La page .html s'ouvre sur n'importe quel téléphone ou ordinateur, avec une mise en page de livre.</div></div>`:''}`}`}<div class="small">${new Date(e.ts).toLocaleDateString('fr-FR',{day:'numeric',month:'long',year:'numeric'})}${e.words?`, ${e.words} mots`:''}</div>${writing?'':listChipsHTML(e)}${chNavHTML(b,e,'top')}<div class="rtext" id="rtext" style="margin-top:14px">${storyHTML(b,e,isMulti(b,e)?curCh(b,e):null)}</div>${b&&!writing&&looksCut(b.chapters[isMulti(b,e)?curCh(b,e):0])?`<div class="banner" style="margin-top:12px">✂️ Ce ${isMulti(b,e)?'chapitre':'texte'} s'arrête en pleine phrase. <button class="btn gold small" data-repair="${isMulti(b,e)?curCh(b,e):0}" style="margin-left:6px">Le terminer</button></div>`:''}${chNavHTML(b,e,'bottom')}</article>
+    <article class="reader">${renaming===e.id?`<div class="creply" style="margin-bottom:8px"><input type="text" id="rnin" value="${esc(e.title)}" aria-label="Nouveau titre"><button class="btn small gold" data-rnok="${e.id}">OK</button></div>`:`<h2 id="rtitle">${esc(e.title)}</h2>${writing?'':`<button class="btn ghost small" data-rn="${e.id}" style="margin:2px 6px 8px 0">✏️ Renommer</button><button class="btn ghost small" data-sexp="${e.id}" aria-expanded="${exportOpen===e.id}" style="margin:2px 0 8px">📤 Exporter</button>${exportOpen===e.id?`<div class="card" style="margin:4px 0 10px"><div class="small" style="margin-bottom:8px">Pour la faire lire à quelqu'un : envoie-lui le fichier par message ou par e-mail.</div><div class="actions" style="justify-content:flex-start;gap:8px"><button class="btn gold small" data-sexpk="${e.id}§html">📄 Page lisible (.html)</button><button class="btn ghost small" data-sexpk="${e.id}§txt">Texte brut (.txt)</button><button class="btn ghost small" data-sexpk="${e.id}§epub">📖 EPUB</button><button class="btn ghost small" data-sexpk="${e.id}§fantheque">📚 Fanthèque (.json)</button></div><div class="small" style="margin-top:8px">La page .html s'ouvre sur n'importe quel téléphone ou ordinateur, avec une mise en page de livre.</div></div>`:''}`}`}<div class="small">${new Date(e.ts).toLocaleDateString('fr-FR',{day:'numeric',month:'long',year:'numeric'})}${e.words?`, ${e.words} mots`:''}</div>${writing?'':listChipsHTML(e)}${b&&!writing?`<div class="row"><button class="btn ghost small" data-fork="${e.id}">🌿 Variante à partir du chapitre ${curCh(b,e)+1}</button><button class="btn ghost small" data-forkbefore="${e.id}">Repartir du début</button></div>`:''}${e.forkOf?`<p class="small">🌿 Variante de ${esc(S.stories.find(x=>x.id===e.forkOf.id)?.title||'une histoire')} (après chapitre ${e.forkOf.afterChapter})</p>`:''}${chNavHTML(b,e,'top')}<div class="rtext" id="rtext" style="margin-top:14px">${storyHTML(b,e,isMulti(b,e)?curCh(b,e):null)}</div>${b&&!writing&&looksCut(b.chapters[isMulti(b,e)?curCh(b,e):0])?`<div class="banner" style="margin-top:12px">✂️ Ce ${isMulti(b,e)?'chapitre':'texte'} s'arrête en pleine phrase. <button class="btn gold small" data-repair="${isMulti(b,e)?curCh(b,e):0}" style="margin-left:6px">Le terminer</button></div>`:''}${chNavHTML(b,e,'bottom')}</article>
     ${writing?`<div class="actions"><span class="pending"><span class="dots">Écriture en cours</span></span><button class="btn danger small" id="sstop">Arrêter</button></div>`:
     (e.saga&&b&&b.chapters.length>=e.saga.total)?`<div class="card"><div class="nm">✦ Histoire terminée (${e.saga.total} chapitres)</div><div class="actions"><button class="btn small ${e.fav?'gold':'ghost'}" data-sfav="${e.id}">${e.fav?'★ Favori':'☆ Favori'}</button><button class="btn danger small" data-sdel="${e.id}">Supprimer</button></div></div>`:
     `<div class="card"><label for="sfb">Ton avis sur cette histoire (retenu pour toutes les prochaines)</label><textarea id="sfb" placeholder="Ex : la fin était trop subtile, j'aurais voulu plus de moments entre eux, l'humour du hibou était top…"></textarea><div class="actions"><span></span><button class="btn small ghost" id="sfbgo">Retenir</button></div></div>
@@ -1961,6 +1978,8 @@ function charsView(){
     ${gauge(c.score)}<div class="small">${c.score} / 100. ${esc(c.name.split(' ')[0])} ${esc(tierFor(c).unlock)}.</div>${nextTier(c)}
     <label style="margin-top:10px">📌 À ne jamais oublier (${esc(c.name.split(' ')[0])} s'en souviendra toujours)</label><textarea id="core-${c.id}" data-core="${c.id}" placeholder="Ex : nous sommes mariés depuis le bal d'hiver ; nous vivons ensemble aux cachots…">${esc(c.core||'')}</textarea>
     <label>Il te parle en</label><select data-addr="${c.id}" style="width:100%;padding:8px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit"><option value="">Laisser le perso décider</option><option value="tu"${c.addrLock==='tu'?' selected':''}>Tutoiement (toujours « tu »)</option><option value="vous"${c.addrLock==='vous'?' selected':''}>Vouvoiement (toujours « vous »)</option></select>
+    <details><summary>📔 Album chronologique</summary><button class="btn small ghost" data-albumadd="${c.id}">＋ Souvenir</button><button class="btn small ghost" data-albumchat="${c.id}">Voir vos messages</button>
+    ${[...(c.album||[]).map(x=>({...x,source:'album'})),...(c.pins||[]).map(x=>({ts:x.ts,title:'Message épinglé',note:x.t,source:'pin'}))].sort((a,b)=>b.ts-a.ts).map(x=>`<div class="card" style="padding:8px;margin:6px 0"><div class="small">${new Date(x.ts||now()).toLocaleDateString('fr-FR')} · ${esc(x.title)}</div><p style="margin:4px 0">${esc(x.note||'')}</p>${x.source==='album'?`<button class="btn ghost small" data-albumedit="${c.id}§${x.id}">✏️</button><button class="btn danger small" data-albumdel="${c.id}§${x.id}">Retirer</button>`:''}</div>`).join('')||'<p class="small">Les moments que tu gardes et les aventures terminées apparaîtront ici.</p>'}</details>
     ${(c.pins||[]).length?`<label style="margin-top:10px">💫 Moments gardés en mémoire</label>${c.pins.map((x,i)=>`<div class="small" style="display:flex;gap:6px;align-items:flex-start;margin:4px 0"><span style="flex:1">${new Date(x.ts).toLocaleDateString('fr-FR')} · <b>${esc(x.who==='me'?S.me.name:c.name.split(' ')[0])}</b> : « ${esc(x.t.slice(0,160))}${x.t.length>160?'…':''} »</span><button class="crbtn" data-unpin="${c.id}§${i}" aria-label="Retirer">✕</button></div>`).join('')}`:''}
     <div class="small" style="margin-top:6px">${SECRET_TIERS.map((t,i)=>(c.secrets||[])[i]?`🔓 ${esc(c.secrets[i])}`:`🔒 Secret (${t.name})`).join('<br>')}</div>
     ${pendingSecret(c)>=0?`<button class="btn gold small" data-secret="${c.id}" style="margin-top:8px">🤫 ${esc(c.name.split(' ')[0])} a quelque chose à te confier</button>`:''}
@@ -2042,15 +2061,21 @@ document.getElementById('bellbtn').addEventListener('click',()=>{if(tab!=='notif
 document.getElementById('who').addEventListener('click',()=>openProfile('me'));
 document.getElementById('statsbtn').addEventListener('click',()=>{tab='stats';openChat=null;render();window.scrollTo(0,0)});
 document.getElementById('tabs').addEventListener('click',e=>{
+  if(!authLocalReady||paused)return;
   const b=e.target.closest('button[data-tab]');if(!b)return;
   tab=b.dataset.tab;openChat=null;rxOpen=null;if(tab==='stories'&&!busy.story)storyOpen=null;render();window.scrollTo(0,0);if(tab==='dms')maybeSpontaneous();if(tab==='feed'){tagFilter=null;maybeSnaps()}
 });
 document.getElementById('view').addEventListener('click',e=>{
+  if(!authLocalReady||paused)return;
   const tg=e.target.closest('[data-tag]');if(tg){tagFilter=tg.dataset.tag;tab='feed';openChat=null;render();window.scrollTo(0,0);return}
   const gt=e.target.closest('[data-goto]');if(gt){goTo({t:'post',id:gt.dataset.goto});return}
   const pf=e.target.closest('[data-prof]');if(pf){openProfile(pf.dataset.prof);return}
   const mb=e.target.closest('[data-mrx]');if(mb&&!e.target.closest('button')){mrxOpen=mrxOpen===mb.dataset.mrx?null:mb.dataset.mrx;render();return}
   const t=e.target.closest('button');if(!t)return;
+  if(t.dataset.albumadd){const c=charById(t.dataset.albumadd);if(c)askText('Souvenir à conserver','',v=>{c.album=c.album||[];c.album.unshift({id:uid(),ts:now(),title:'Souvenir',note:v,kind:'manual'});save();render()},1000);return}
+  if(t.dataset.albumedit){const [cid,id]=t.dataset.albumedit.split('§'),c=charById(cid),x=c&&c.album&&c.album.find(y=>y.id===id);if(x)askText('Modifier le souvenir',x.note||'',v=>{x.note=v;save();render()},1000);return}
+  if(t.dataset.albumdel){const [cid,id]=t.dataset.albumdel.split('§'),c=charById(cid);if(c)ask('Retirer ce souvenir de l’album ?',()=>{c.album=(c.album||[]).filter(x=>x.id!==id);save();render()});return}
+  if(t.dataset.albumchat){tab='dms';openChat=t.dataset.albumchat;render();scrollChat();return}
   if(t.dataset.unpin){const [cid,i]=t.dataset.unpin.split('§');const c=charById(cid);if(c&&c.pins){const x=c.pins.splice(+i,1)[0];(S.dms[cid]||[]).forEach(m=>{if(m.pinned&&x&&String(m.text).replace(/\s+/g,' ').slice(0,320)===x.t)delete m.pinned});save();render()}return}
   if(t.dataset.mpin){const pa=t.dataset.mpin.split('§');const c=charById(pa[1]);const m=msgArr('d',pa[1])[+pa[2]];mrxOpen=null;
     if(c&&m){c.pins=c.pins||[];const txt=String(m.text).replace(/\s+/g,' ').slice(0,320);
@@ -2086,6 +2111,16 @@ document.getElementById('view').addEventListener('click',e=>{
   if(t.dataset.rxlist){showRx(t.dataset.rxlist);return}
   if(t.id==='mbexport'){exportAll();return}
   if(t.dataset.sexp){exportOpen=exportOpen===t.dataset.sexp?null:t.dataset.sexp;render();return}
+  if(t.dataset.fork||t.dataset.forkbefore){
+    const e=S.stories.find(x=>x.id===(t.dataset.fork||t.dataset.forkbefore)),b=e&&bodies[e.id];if(!e||!b||busy.story)return;
+    const keep=t.dataset.forkbefore?0:curCh(b,e)+1;
+    askText('Titre de cette version alternative',e.title+' — Variante',async title=>{
+      const f=safe.forkStory(e,b,keep,uid(),now(),title);
+      if(f.entry.saga&&f.entry.saga.total<=keep)f.entry.saga.total=keep+1;
+      S.stories.unshift(f.entry);bodies[f.entry.id]=f.body;storyOpen=f.entry.id;
+      await saveBody(f.entry.id);save();render();toast('Variante créée. L’original reste intact.');
+    },120);return;
+  }
   if(t.dataset.sexpk){const [id,k]=t.dataset.sexpk.split('§');exportStory(id,k);return}
   if(t.dataset.retry){const [k,id]=t.dataset.retry.split('§');const arr=k==='d'?(S.dms[id]||[]):((gid(id)||{}).msgs||[]);const last=arr[arr.length-1];
     if(last&&last.from==='sys'&&last.retry){const r=last.retry;arr.pop();for(let j=arr.length-1;j>=0;j--){if(arr[j].from==='me'&&arr[j].text===r.text){arr.splice(j,1);break}if(arr[j].from!=='sys')break}
@@ -2128,13 +2163,14 @@ document.getElementById('view').addEventListener('click',e=>{
   else if(t.id==='sback'){storyOpen=null;renaming=null;render();window.scrollTo(0,0)}
   else if(t.id==='sstop'){if(storyCtl)storyCtl.abort()}
   else if(t.dataset.sfav){const e=S.stories.find(x=>x.id===t.dataset.sfav);if(e){e.fav=!e.fav;save();render()}}
-  else if(t.dataset.sdel){const e=S.stories.find(x=>x.id===t.dataset.sdel);if(e)ask(`Supprimer « ${e.title} » ?`,()=>{S.stories=S.stories.filter(x=>x.id!==e.id);dropBody(e.id);storyOpen=null;save();render()});}
+  else if(t.dataset.sdel){const e=S.stories.find(x=>x.id===t.dataset.sdel);if(e)ask(`Supprimer « ${e.title} » ?`,async()=>{if(!await dropBody(e.id))return;S.stories=S.stories.filter(x=>x.id!==e.id);storyOpen=null;save();render()});}
   else if(t.dataset.scont){const d=document.getElementById('sdir');continueStory(t.dataset.scont,d?d.value.trim():'')}
   else if(t.id==='absgo')runAbsence();
-  else if(t.id==='absno'||t.id==='absok'){absence.state='closed';render()}
+  else if(t.id==='absno'||t.id==='absok'){if(t.id==='absok'&&S.absenceRecap)S.absenceRecap.dismissed=true;absence.state='closed';save();render()}
   else if(t.id==='sback2'){tab='feed';render();window.scrollTo(0,0)}
   else if(t.dataset.price){const u=U();u.price=t.dataset.price;if(u.price==='sonnet'){u.pin=3;u.pout=15}if(u.price==='haiku'){u.pin=1;u.pout=5}save();render()}
   else if(t.id==='usave'){const u=U();const num=(id,def)=>{const el=document.getElementById(id);if(!el)return def;const v=parseFloat(String(el.value).replace(',','.'));return isFinite(v)&&v>=0?v:def};u.eur=num('ueur',u.eur);u.pin=num('upin',u.pin);u.pout=num('upout',u.pout);u.limit=Math.round(num('ulimit',u.limit));u.users=Math.round(num('uusers',u.users));save();render();toast('Réglages enregistrés.')}
+  else if(t.id==='absave'){S.absencePrefs={enabled:document.getElementById('aben').checked,hours:Math.max(1,Math.min(72,+document.getElementById('abhours').value||2)),maxPosts:Math.max(1,Math.min(5,+document.getElementById('abmax').value||3))};save();render();toast('Rattrapage réglé.')}
   else if(t.id==='ureset'){ask('Remettre tous les compteurs à zéro ?',()=>{const u=U();u.days={};u.since=now();save();render()});}
   else if(t.dataset.clike){const [pid,ci]=t.dataset.clike.split('|');const p=S.posts.find(x=>x.id===pid);const cm=p&&p.comments[+ci];if(cm){cm.likes=cm.likes||[];
     if(cm.likes.includes('me'))cm.likes=cm.likes.filter(x=>x!=='me');
@@ -2235,10 +2271,40 @@ S.chars.forEach(c=>{if(!c.difficulty&&c.id==='snape')c.difficulty='Difficile'});
 S.notifs=S.notifs||[];
 render();
 setInterval(tick,1500);
-setTimeout(()=>maybeSnaps(),6000);
+// Les stories spontanées démarrent après chargement du compte.
 
 /* ---------- runtime ---------- */
-function banner(t){const b=document.getElementById('banner');b.textContent=t;b.hidden=!t}
+function banner(t){const b=document.getElementById('banner');if(syncBlocked&&!t)return;b.textContent=t;b.hidden=!t}
+function conflictBanner(){
+  syncBlocked=true;
+  const b=document.getElementById('banner');b.hidden=false;b.textContent='⚠️ Deux versions existent. La synchronisation est suspendue ; tes données locales et distantes restent distinctes. ';
+  const ex=document.createElement('button');ex.className='btn small ghost';ex.textContent='Exporter ma copie';ex.onclick=exportAll;
+  const reload=document.createElement('button');reload.className='btn small';reload.textContent='Utiliser la version en ligne';reload.onclick=async()=>{
+    if(!confirm('Tu vas utiliser la copie en ligne. Télécharge d’abord ta copie locale : elle peut contenir des changements absents du cloud. Continuer ?'))return;
+    if(window.MBApp&&!await window.MBApp.prepare())return;
+    try{const copy={app:'mortelbook',version:2,exportedAt:now(),state:S,bodies:{}};
+      for(const e of S.stories||[]){const body=await loadBody(e.id,false);if(!body)throw Error('Histoire non disponible : '+e.title);copy.bodies[e.id]=body}
+      const dl=await claude.use('downloads');await dl.save({filename:'mortelbook-conflit-'+Date.now()+'.json',data:JSON.stringify(copy)});
+      STORE.keys().filter(k=>k===KEY||k==='mb-base'||k==='mb-dirty'||k.startsWith('mb-story-')).forEach(k=>STORE.removeItem(k));location.reload();
+    }catch(e){toast('Impossible de préserver la copie complète ; aucune donnée supprimée.')}
+  };
+  b.append(ex,reload);
+}
+window.MBApp={pause:v=>{paused=!!v},backup:async()=>{
+  const out={app:'mortelbook',version:2,state:JSON.parse(JSON.stringify(S)),bodies:{}};
+  for(const e of S.stories||[]){const body=await loadBody(e.id,!syncBlocked);if(!body)throw Error('Contenu manquant : '+e.title);out.bodies[e.id]=JSON.parse(JSON.stringify(body))}
+  return safe.validateBackup(out);
+},prepare:async()=>{
+  if(Object.keys(busy).length){toast('Attends la fin de l’action en cours.');return false}
+  if(saveTimer){clearTimeout(saveTimer);saveTimer=null;S.savedAt=now();try{STORE.setItem('mb-dirty','1')}catch(e){}}
+  if(authLocalReady){try{STORE.setItem(KEY,JSON.stringify(S));if(syncBlocked)STORE.setItem('mb-dirty','1')}catch(e){toast('Stockage local saturé : exporte d’abord ta copie.');return false}}
+  await saving;
+  if(!syncBlocked&&remoteLoaded)await syncRemote();
+  if(saveErr&&!syncBlocked){toast('La dernière sauvegarde n’est pas encore arrivée en ligne.');return false}
+  return true;
+}};
+
+window.addEventListener('online',()=>{if(remoteLoaded&&!syncBlocked&&!paused)saving=saving.then(syncRemote).catch(()=>{});else if(authLocalReady&&!remoteLoaded)banner('Connexion retrouvée : recharge la page pour comparer la sauvegarde et reprendre la synchronisation.');});
 if(!window.claude||!window.claude.use){banner("Le module de connexion n'a pas pu se charger. Recharge la page.")}
 else{
   samplePromise=claude.use('sample');samplePromise.then(s=>{sample=s;if(!s)banner("Les persos ne peuvent pas répondre pour l'instant.")});
@@ -2247,24 +2313,27 @@ else{
     try{
       const id=await user.id();if(!id)return;
       dbRef=db;myId=id;dbReadyResolve(true);
-      if(storyOpen){const sid=storyOpen;loadBody(sid,true).then(()=>{if(storyOpen===sid&&!busy.story)render()})}
+       let local=null,base={};try{local=JSON.parse(STORE.getItem(KEY)||'null');base=JSON.parse(STORE.getItem('mb-base')||'{}')}catch(e){}
+       if(local&&Array.isArray(local.chars))S=local;
+       authLocalReady=true;
+       if(storyOpen){const sid=storyOpen;loadBody(sid,true).then(()=>{if(storyOpen===sid&&!busy.story)render()})}
       const col=db.collection('data/users/'+id);
       let rs=null;for(let a=0;;a++){try{rs=await getKey(col,'state');break}catch(e){if(a>=2)throw e;await new Promise(r=>setTimeout(r,1500))}}
       if(rs){
         const remote=JSON.parse(rs);
         if(remote&&remote.chars){
           remote.dms=remote.dms||{};
-          await Promise.all(remote.chars.map(async c=>{try{const xs=await getKey(col,'dm-'+c.id);if(xs){const t=JSON.parse(xs);if(Array.isArray(t)&&t.length>=(remote.dms[c.id]||[]).length)remote.dms[c.id]=t}}catch(e){}}));
-          await Promise.all((remote.groups||[]).map(async g=>{try{const xs=await getKey(col,'grp-'+g.id);if(xs){const t=JSON.parse(xs);if(Array.isArray(t))g.msgs=t}}catch(e){}g.msgs=g.msgs||[]}));
-          if(!remote.fresh&&((remote.sid&&remote.sid!==S.sid)||contentAt(remote)>=contentAt(S))){
-            S=remote;
-            if(!absence){const g=now()-(S.lastSeen||0);if(S.lastSeen&&g>2*3600e3&&S.chars.length>=2)absence={hours:Math.round(g/3600e3),since:S.lastSeen,state:'idle'}}
-          }
-          S.lastSeen=now();migrate();render();
+          if(remote.storageVersion!==2){await Promise.all(remote.chars.map(async c=>{try{const xs=await getKey(col,'dm-'+c.id);if(xs){const t=JSON.parse(xs);if(Array.isArray(t)&&t.length>=(remote.dms[c.id]||[]).length)remote.dms[c.id]=t}}catch(e){}}));
+          await Promise.all((remote.groups||[]).map(async g=>{try{const xs=await getKey(col,'grp-'+g.id);if(xs){const t=JSON.parse(xs);if(Array.isArray(t))g.msgs=t}}catch(e){}g.msgs=g.msgs||[]}));}
+           const dirty=STORE.getItem('mb-dirty')==='1';
+           const choice=safe.shouldUseLocal({remoteRevision:MB.revision('state'),localRevision:base.revision,dirty,hasLocal:!!local,hasRemote:true});
+           if(choice==='remote'){S=remote;try{STORE.removeItem('mb-dirty');STORE.setItem('mb-base',JSON.stringify({revision:MB.revision('state'),at:remote.savedAt||0}))}catch(e){}}
+           else if(choice==='conflict')conflictBanner();
+           migrate();render();
         }
       }
       if(!S.sid)S.sid=uid();
-      remoteLoaded=true;
+      remoteLoaded=true;authLocalReady=true;initAbsence();migrate();render();if(syncBlocked)return;
       S.chars.forEach(async c=>{try{const k=await getKey(col,'core-'+c.id);if(k&&k.trim()){const cur=String(c.core||'');if(!cur.includes(k.trim()))c.core=(cur.trim()?cur.trim()+'\n':'')+k.trim();await col.doc('core-'+c.id).delete();save()}}catch(e){}});
       S.chars.forEach(async c=>{try{const v=await getKey(col,'voice-'+c.id);if(v){const a=JSON.parse(v);if(Array.isArray(a)&&a.length){c.voice=a.map(x=>String(x).slice(0,500));c.voiceSeeded=true}}}catch(e){}});
       try{
@@ -2282,8 +2351,8 @@ else{
         }
         if(n){S.stories.sort((a,b)=>b.ts-a.ts);toast(`📚 ${n} histoire${n>1?'s':''} retrouvée${n>1?'s':''} et remise${n>1?'s':''} dans ta bibliothèque.`);render()}
       }catch(e){}
-      save();
-    }catch(e){banner(`⚠️ Impossible de charger la sauvegarde en ligne (${e&&e.code||'erreur'}). Les données de cet appareil sont utilisées.`)}
+      if(!rs||STORE.getItem('mb-dirty')==='1')save();else try{STORE.setItem(KEY,JSON.stringify(S))}catch(e){};setTimeout(()=>maybeSnaps(),6000);
+    }catch(e){authLocalReady=true;initAbsence();migrate();render();banner(`⚠️ Impossible de charger la sauvegarde en ligne (${e&&e.code||'erreur'}). Les données de cet appareil sont utilisées.`)}
   });;
 }
 })();
