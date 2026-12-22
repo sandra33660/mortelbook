@@ -10,9 +10,9 @@ const SB_URL=String(CFG.supabaseUrl||'').replace(/\/+$/,'');
 const SB_KEY=CFG.supabaseAnonKey||'';
 const LS_SESSION='mb-session',LS_AI='mb-ai';
 const SAFE=window.MBSafe;
-let workspace='legacy',accountReady=false;
+let workspace='legacy',accountReady=false,boundAccount=null;
 const noStorage={getItem:()=>null,setItem:()=>{},removeItem:()=>{},keys:()=>[]};
-const storage=(kind)=>accountReady&&session&&session.user&&session.user.id?SAFE.scopeStorage(localStorage,session.user.id,kind||workspace):noStorage;
+const storage=(kind)=>accountReady&&boundAccount?SAFE.scopeStorage(localStorage,boundAccount,kind||workspace):noStorage;
 const appStore=Object.freeze({getItem:k=>storage().getItem(k),setItem:(k,v)=>storage().setItem(k,v),removeItem:k=>storage().removeItem(k),keys:()=>storage().keys()});
 const userStore=()=>storage('settings');
 let workspaceInfo=null,workspaceRevision=null;
@@ -75,6 +75,7 @@ async function token(){
 
 /* ---------------- Supabase : table kv ---------------- */
 async function rest(method,query,body,extra){
+  if(boundAccount&&(!session||session.user.id!==boundAccount))throw{code:'unavailable',message:'Compte changé, recharge nécessaire'};
   let res;
   try{
     res=await fetch(`${SB_URL}/rest/v1/kv${query}`,{method,headers:Object.assign({apikey:SB_KEY,Authorization:'Bearer '+await token(),'Content-Type':'application/json'},extra||{}),body:body?JSON.stringify(body):undefined});
@@ -240,7 +241,7 @@ async function callOpenRouter(model,prompt,o){
 }
 async function callOnce(r,prompt,o){
   if(!r||!r.m||r.p==='none')throw{code:'no_model'};
-  if(!accountReady||!session)throw{code:'unavailable'};
+  if(!accountReady||!session||session.user.id!==boundAccount)throw{code:'unavailable'};
   const reservation=await budgetReservation(r,prompt,o);
   /* Délai maximum : si le modèle ne finit pas à temps, on passe au suivant au lieu d'attendre indéfiniment. */
   const ms=o.timeout||((o.route==='story'||o.route==='storyFine'||o.route==='spicy')?300000:150000);
@@ -348,6 +349,7 @@ function showLogin(msg){
     try{
       if(kind==='signup'){const j=await authCall('signup',{email,password});if(!j.access_token){er.innerHTML='<span class="ok">Compte créé. Confirme ton e-mail (lien reçu), puis connecte-toi.</span>';return}saveSession(fromToken(j))}
       else saveSession(fromToken(await authCall('token?grant_type=password',{email,password})));
+      if(boundAccount){location.reload();return}
       await afterLogin();loginEl.remove();loginEl=null;
     }catch(e){er.textContent=e.message||'Connexion impossible.'}
   };
@@ -356,7 +358,7 @@ function showLogin(msg){
   loginEl.querySelector('#mbpw').addEventListener('keydown',e=>{if(e.key==='Enter')go('login')});
 }
 async function afterLogin(){
-  accountReady=true;
+  boundAccount=session.user.id;accountReady=true;
   const cached=userStore().getItem('workspace');
   workspace=SAFE && /^[a-z0-9_-]+$/i.test(cached||'')?cached:'legacy';
   try{workspaceInfo=await kvGet('settings','workspace');workspace=workspaceInfo&&workspaceInfo.id||'legacy';workspaceRevision=revisionMap.get(revKey('settings','workspace'));userStore().setItem('workspace',workspace)}catch(e){}

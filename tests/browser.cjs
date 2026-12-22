@@ -98,6 +98,18 @@ async function run(){
   await p.locator('[data-sexp="histoire"]').click();
   const download= p.waitForEvent('download');await p.locator('[data-sexpk="histoire§fantheque"]').click();
   const file=await download;const js=JSON.parse(await fs.readFile(await file.path(),'utf8'));assert.equal(js.story.id,'histoire');assert.deepEqual(js.story.chapters,['Un chapitre spécial.']);
+  // EPUB and branch are generated without touching the original.
+  await p.locator('[data-sexp="histoire"]').click();const epub=p.waitForEvent('download');await p.locator('[data-sexpk="histoire§epub"]').click();
+  const epubfile=await fs.readFile(await (await epub).path());assert.equal(epubfile.readUInt32LE(0),0x04034b50);
+  await p.locator('[data-fork="histoire"]').click();await p.locator('.askov input').fill('Variante test');await p.locator('.askov [data-a="1"]').click();
+  await p.getByText('Variante test',{exact:true}).waitFor();await p.locator('#sback').click();await p.locator('[data-sopen="histoire"]').waitFor();
+  // Clone the complete workspace, then restore original via its saved pointer.
+  const sourceId=rows.get(key(userA,'settings','workspace')).data.id;
+  await openSettings();
+  await Promise.all([p.waitForNavigation({waitUntil:'domcontentloaded',timeout:15000}),p.locator('#mbfork').click()]);
+  await p.waitForFunction(()=>document.getElementById('who')?.textContent.includes('Nouvel univers'));
+  const clone=rows.get(key(userA,'settings','workspace')).data;
+  assert.notEqual(clone.id,sourceId);assert.ok(clone.history.includes(sourceId));assert.ok(clone.history.includes('legacy'));
   // Restore original workspace via its saved pointer.
   await openSettings();await p.locator('#mbrestore').click();await p.getByText('Espace d’origine',{exact:true}).last().click();
   await p.waitForFunction(()=>document.getElementById('who')?.textContent.includes('Alice'),{},{timeout:12000});
@@ -105,8 +117,19 @@ async function run(){
   assert.ok((await p.locator('#who').textContent()).includes('Bob'));
   const check=await p.evaluate(()=>{const keys=Object.keys(localStorage);return {keys,active:MB.storage.getItem('mortelbook-v1'),legacy:localStorage.getItem('mortelbook-v1')}});
   assert.ok(check.active.includes('Bob'));assert.ok(!check.active.includes('Nouvel univers'));assert.ok(check.legacy.includes('Ancien compte'));
+  // Simulate competing state write: the local album must stay available without overwriting remote state.
+  await closeSettings();
+  const bobColl='data/users/'+userB,bobKey=key(userB,bobColl,'state'),remoteBob=rows.get(bobKey);
+  const remoteState=JSON.parse(remoteBob.data.s);remoteState.me.name='Bob distant';
+  rows.set(bobKey,{...remoteBob,updated_at:new Date(Date.now()+5000).toISOString(),data:{s:JSON.stringify(remoteState),at:Date.now()}});
+  await p.locator('[data-tab="chars"]').click();
+  await p.getByText('📔 Album chronologique',{exact:true}).click();
+  await p.locator('[data-albumadd="perso"]').click();await p.locator('.askov input').fill('Copie locale Bob');await p.locator('.askov [data-a="1"]').click();
+  await p.waitForFunction(()=>document.querySelector('#banner')?.textContent.includes('Deux versions existent'));
+  assert.ok(JSON.parse(rows.get(bobKey).data.s).me.name.includes('Bob distant'));
+  const bobLocal=await p.evaluate(()=>MB.storage.getItem('mortelbook-v1'));assert.ok(bobLocal.includes('Copie locale Bob'));
   assert.deepEqual(errors,[]);
-  console.log('Integration: isolated accounts, budget block, failed/successful import, album, Fanthèque export, restore passed.');
+  console.log('Integration: isolated accounts, budget block, failed/successful import, album, Fanthèque + EPUB export, forked story and workspace, restore and conflicting device passed.');
  }finally{if(browser)await browser.close();await new Promise(r=>server.close(r))}
 }
 run().catch(e=>{console.error(e);process.exitCode=1});
